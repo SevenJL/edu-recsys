@@ -7,19 +7,20 @@ requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 
 dependencies = [
-    "dm-haiku>=0.0.13",
-    "jax>=0.4.0",
     "numpy>=1.26",
     "fastapi>=0.100",
     "uvicorn[standard]>=0.23",
     "pydantic>=2.0",
-    "faiss-cpu>=1.7; platform_system != 'Linux'",
-    "faiss-gpu>=1.7; platform_system == 'Linux'",
 ]
 
 [project.optional-dependencies]
+model = ["dm-haiku>=0.0.13", "jax>=0.4.0"]
+ann = [
+    "faiss-cpu>=1.7; platform_system != 'Linux'",
+    "faiss-gpu>=1.7; platform_system == 'Linux'",
+]
 gpu = ["jax[cuda12]", "faiss-gpu>=1.7"]
-dev = ["pytest", "httpx"]
+dev = ["pytest", "httpx", "dm-haiku>=0.0.13", "jax>=0.4.0"]
 
 [tool.setuptools.packages.find]
 include = ["*.py", "edu/*.py"]
