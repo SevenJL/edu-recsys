@@ -9,15 +9,15 @@
 
 ## 项目简介
 
-一个**无状态的 Python 微服务**，使用与 X.com 信息流相同的 **双塔检索 + Grok-1 Transformer 精排** 架构，为教育视频打分排序。你的 Java 后端通过 HTTP 传入用户画像 + 候选视频 JSON，服务返回带分数、概率和推荐理由的排序结果，耗时约 5ms。
+一个**无状态的 Python 微服务**，当前采用“混合 MVP”实现：默认 `hybrid` 模式在没有训练好模型资产时使用确定性的教育规则排序，避免随机模型影响推荐；未来 `model` 模式用于接入训练好的双塔检索 + Grok-1 Transformer 精排资产。你的 Java 后端通过 HTTP 传入用户画像 + 候选视频 JSON，服务返回带分数、概率和推荐理由的排序结果。
 
 ```
 ┌──────────────┐   POST /api/v1/recommend    ┌──────────────────────┐
 │  Java (PG)   │ ──────────────────────────> │  edu-recsys (Python) │
-│  用户+做题数据 │  {user, history, candidates} │  ├─ Grok-1 Transformer│
-│              │ <────────────────────────── │  ├─ Two-Tower 双塔检索 │
-└──────────────┘  {results: [{id,score,...}]}  │  ├─ FAISS ANN 索引    │
-                                               │  └─ MLP 打分器        │
+│  用户+做题数据 │  {user, history, candidates} │  ├─ 规则打分器        │
+│              │ <────────────────────────── │  ├─ 推荐理由生成      │
+└──────────────┘  {results: [{id,score,...}]}  │  ├─ 可选 ANN 索引     │
+                                               │  └─ 预留模型路径      │
 ┌──────────────┐                               └──────────────────────┘
 │  Go (视频)    │  (不直接调用 — Java 组装       Docker · GPU · <10ms
 │  视频元数据    │   候选视频后统一请求)
@@ -127,8 +127,13 @@ docker compose up -d
   "meta": {
     "elapsed_ms": 4.2,                    // 总耗时（毫秒）
     "candidates_in": 500,                 // 传入的候选视频数
-    "retrieved": 200,                     // 检索阶段召回的候选数
+    "candidates_unique": 500,             // 去重后的候选视频数
+    "retrieved": 500,                     // 参与排序的候选数
     "returned": 20,                       // 最终返回的结果数
+    "scoring_mode": "rules",              // 实际使用的打分模式
+    "model_loaded": false,                // 是否已加载训练好的模型资产
+    "candidate_batches": 16,              // 按 candidate_len 计算的候选批次数
+    "warnings": [],
     "version": "1.0.0"
   }
 }
@@ -148,18 +153,18 @@ docker compose up -d
 
 ## 算法原理
 
-### 两阶段推荐架构
+### 混合 MVP 推荐架构
 
 ```
-第一阶段 — 双塔检索 (Two-Tower Retrieval)
-  用户塔：  用户画像 + 观看历史 → Grok-1 Transformer 编码 → L2归一化向量
-  视频塔：  视频元数据 → 2层MLP (SiLU激活) → L2归一化向量
-  相似度：  点积 → FAISS ANN 索引 → Top-200 候选视频
-
-第二阶段 — Transformer 精排 (Ranking)
-  [用户 | 历史₁…历史₁₂₈ | 候选₁…候选₃₂] → Grok-1 Transformer
-  → 10种行为预测 logits → sigmoid → 10个概率
+默认路径 — 规则 / hybrid fallback
+  用户画像 + 观看历史 + 候选视频
+  → 年级、薄弱知识点、偏好科目、历史反馈、quiz_after_score、难度、时长、已看降权
+  → 10种行为伪概率
   → 加权求和 → 最终分数
+
+预留路径 — 模型推理
+  需要训练好的 retrieval/ranker checkpoint 和版本化 embedding 表。
+  如果资产缺失，hybrid 自动回退规则；model 模式会明确报错。
 
 最终分数 = 1.0×P(完播) + 1.2×P(做题进步) + 0.7×P(收藏) + 0.5×P(点赞)
           + 0.6×P(重播) + 0.4×P(关注) + 0.3×P(评论) + 0.3×P(分享)
@@ -172,7 +177,7 @@ docker compose up -d
 
 ### Grok-1 Transformer 的候选隔离注意力
 
-精排阶段使用特殊的注意力掩码：
+预留的模型精排阶段使用特殊的注意力掩码：
 - 用户 + 历史：互相可以完整关注（因果注意力）
 - 候选视频 → 用户/历史：**可以关注**
 - 候选视频 → 候选视频：**不可以互相关注**（仅保留自注意力对角线）
@@ -246,8 +251,8 @@ resp, err := http.Post(
 
 ### 调用方注意事项
 
-1. **每次传入 200-1000 个候选视频**。FAISS ANN 索引由这些候选实时构建（1000 条向量 < 1ms）。
-2. **传入最多 128 条观看历史**。超出部分模型自动截断（Phoenix `history_seq_len=128`）。
+1. **每次传入 200-1000 个候选视频**。默认规则打分会处理全部候选；可选 ANN/模型路径内部按批处理。
+2. **传入最多 128 条观看历史**。超出部分服务自动截断。
 3. **尽量传入 `quiz_after_score`**（看完后的做题正确率）。这是权重最高的行为特征。
 4. **服务完全无状态**，无 Session、无缓存、无数据库。可以通过负载均衡水平扩展。
 
@@ -275,18 +280,25 @@ resp, err := http.Post(
 | `candidate_len` | 32 | 每批次最大候选数 |
 | `ann_threshold` | 10000 | 候选超过此阈值切换 HNSW 索引 |
 
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `EDU_RECSYS_MODE` | `hybrid` | `rules`、`hybrid` 或 `model` |
+| `EDU_RECSYS_CHECKPOINT_DIR` | 未设置 | 训练好模型资产所在目录 |
+
 ---
 
 ## 性能基准
 
-| 候选视频数 | 检索阶段 | 精排阶段 | 总耗时 |
-|---|---|---|---|
-| 100 | 0.1 ms | 2 ms | ~3 ms |
-| 500 | 0.3 ms | 3 ms | ~5 ms |
-| 1,000 | 0.5 ms | 4 ms | **~6 ms** |
-| 10,000 | 2 ms (HNSW) | 8 ms | ~12 ms |
+默认规则 MVP 在本地 CPU 上的典型耗时：
 
-测试环境：NVIDIA T4 GPU，embedding dim=128，batch size=1。
+| 候选视频数 | 总耗时 |
+|---|---|
+| 50 | ~2 ms |
+| 500 | 低个位数 ms |
+
+实际耗时取决于 Python 运行环境和请求体大小。
 
 ---
 
@@ -311,8 +323,8 @@ x-algorithm/
         ├── __init__.py
         ├── actions.py             行为名称 + 权重配置
         ├── schema.py              Pydantic 请求/响应数据模型
-        ├── index.py               FAISS ANN 索引封装 (FlatIP / HNSW)
-        ├── recommender.py         推荐编排器：检索 → 精排 → 构建响应
+        ├── index.py               ANN 索引封装（FAISS 或 NumPy fallback）
+        ├── recommender.py         推荐编排器：规则/模型选择 → 排序 → 构建响应
         └── service.py             FastAPI 应用 + 路由定义
 ```
 

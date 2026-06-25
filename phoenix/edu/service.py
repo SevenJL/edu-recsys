@@ -1,6 +1,7 @@
 """FastAPI service endpoints for educational video recommendation."""
 
 import logging
+import os
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
@@ -25,6 +26,8 @@ def _get_rec() -> EduRecommender:
             num_layers=4,
             history_len=128,
             candidate_len=32,
+            checkpoint_dir=os.getenv("EDU_RECSYS_CHECKPOINT_DIR"),
+            scoring_mode=os.getenv("EDU_RECSYS_MODE", "hybrid"),
         )
         _rec.initialize()
     return _rec

@@ -9,15 +9,19 @@
 
 ## What is this?
 
-A **stateless Python microservice** that scores and ranks educational videos using the same **Two-Tower Retrieval + Grok-1 Transformer Ranking** architecture that powers X.com's feed. Your Java backend sends user profiles + video candidates as JSON, and gets back a ranked, scored, and explained recommendation list in ~5ms.
+A **stateless Python microservice** that scores and ranks educational videos with a hybrid MVP design:
+
+- Default `hybrid` mode uses deterministic educational rules when trained model assets are unavailable.
+- Future `model` mode is reserved for trained Two-Tower + Grok-1 Transformer assets and refuses to run on random weights.
+- Your Java backend sends user profiles + video candidates as JSON, and gets back a ranked, scored, and explained recommendation list.
 
 ```
 ┌──────────────┐   POST /api/v1/recommend    ┌──────────────────────┐
 │  Java (PG)   │ ──────────────────────────> │  edu-recsys (Python) │
-│  User + Quiz │  {user, history, candidates} │  ├─ Grok-1 Transformer│
-│  Data        │ <────────────────────────── │  ├─ Two-Tower Retrieval│
-└──────────────┘  {results: [{id,score,...}]}  │  ├─ FAISS ANN Index  │
-                                               │  └─ MLP Scorer       │
+│  User + Quiz │  {user, history, candidates} │  ├─ Rule Scorer       │
+│  Data        │ <────────────────────────── │  ├─ Explainability    │
+└──────────────┘  {results: [{id,score,...}]}  │  ├─ Optional ANN      │
+                                               │  └─ Future Model Path │
 ┌──────────────┐                               └──────────────────────┘
 │  Go (Video)  │  (not a direct caller —       Docker · GPU · <10ms
 │  Metadata    │   Java assembles candidates)
@@ -127,8 +131,13 @@ Recommend videos for a user. The service is **stateless** — all data is passed
   "meta": {
     "elapsed_ms": 4.2,
     "candidates_in": 500,
+    "candidates_unique": 500,
     "retrieved": 200,
     "returned": 20,
+    "scoring_mode": "rules",
+    "model_loaded": false,
+    "candidate_batches": 16,
+    "warnings": [],
     "version": "1.0.0"
   }
 }
@@ -148,18 +157,18 @@ Interactive OpenAPI (Swagger) documentation.
 
 ## How It Works
 
-### Two-stage pipeline
+### Hybrid MVP pipeline
 
 ```
-STAGE 1 — Retrieval (Two-Tower)
-  User Tower:  user profile + watch history → Grok-1 Transformer → L2-normalized vector
-  Video Tower: video metadata → 2-layer MLP (SiLU) → L2-normalized vector
-  Similarity:  dot product → FAISS ANN Index → Top-200 candidates
-
-STAGE 2 — Ranking (Transformer)
-  [User | History₁…History₁₂₈ | Candidate₁…Candidate₃₂] → Grok-1 Transformer
-  → per-action logits → sigmoid → 10 engagement probabilities
+DEFAULT — Rules / Hybrid fallback
+  User profile + watch history + candidates
+  → grade, weak KP, preference, history, quiz, difficulty, duration, seen-video features
+  → 10 pseudo action probabilities
   → weighted sum → final score
+
+OPTIONAL — Model path
+  Requires trained retrieval/ranker checkpoints plus versioned embedding tables.
+  If assets are missing, hybrid falls back to rules and model mode fails loudly.
 
 Score = 1.0·P(watch) + 1.2·P(quiz_improve) + 0.7·P(collect) + 0.5·P(like)
         + 0.6·P(replay) + 0.4·P(follow) + 0.3·P(comment) + 0.3·P(share)
@@ -234,8 +243,8 @@ resp, _ := http.Post("http://edu-recsys:8080/api/v1/recommend",
 
 ### Key design decisions for callers
 
-1. **Send 200-1000 candidates** per request. FAISS ANN index is built from these candidates each call (< 1ms for 1000 vectors at dim=128).
-2. **Send up to 128 history items**. The model truncates to 128 (Phoenix `history_seq_len`).
+1. **Send 200-1000 candidates** per request. The default rule scorer handles all candidates; optional ANN/model paths are batched internally.
+2. **Send up to 128 history items**. The service truncates history to 128.
 3. **Include quiz_after_score whenever available**. It's the highest-weighted action.
 4. **The service is stateless**. No sessions, no caching, no database. Scale horizontally with a load balancer.
 
@@ -261,6 +270,13 @@ Model parameters (in `edu/recommender.py`):
 | `candidate_len` | 32 | Max candidates per batch |
 | `ann_threshold` | 10000 | Switch from FlatIP to HNSW |
 
+Environment variables:
+
+| Variable | Default | Description |
+|---|---|---|
+| `EDU_RECSYS_MODE` | `hybrid` | `rules`, `hybrid`, or `model` |
+| `EDU_RECSYS_CHECKPOINT_DIR` | unset | Directory containing trained model assets |
+
 ---
 
 ## File Structure
@@ -284,21 +300,21 @@ x-algorithm/
         ├── __init__.py
         ├── actions.py             Action names + weights configuration
         ├── schema.py              Pydantic request/response models
-        ├── index.py               FAISS ANN index (FlatIP / HNSW)
-        ├── recommender.py         Orchestrator: retrieval → ranking → response
+        ├── index.py               ANN index with FAISS or NumPy fallback
+        ├── recommender.py         Orchestrator: rules/model selection → ranking → response
         └── service.py             FastAPI application + routes
 ```
 
 ## Performance
 
-| Candidates | Retrieval | Ranking | Total |
-|---|---|---|---|
-| 100 | 0.1 ms | 2 ms | ~3 ms |
-| 500 | 0.3 ms | 3 ms | ~5 ms |
-| 1,000 | 0.5 ms | 4 ms | **~6 ms** |
-| 10,000 | 2 ms (HNSW) | 8 ms | ~12 ms |
+Default rule-scoring MVP on a local CPU:
 
-Measured on NVIDIA T4, embedding dim=128, batch size=1.
+| Candidates | Total |
+|---|---|
+| 50 | ~2 ms |
+| 500 | low single-digit ms |
+
+Exact latency depends on Python runtime and request payload size.
 
 ---
 
