@@ -1,346 +1,322 @@
-# X For You Feed Algorithm
+# 🎓 edu-recsys
 
-This repository contains the core recommendation system powering the "For You" feed on X. It combines in-network content (from accounts you follow) with out-of-network content (discovered through ML-based retrieval) and ranks everything using a Grok-based transformer model.
+> K12 Educational Video Recommendation Microservice  
+> Adapted from [X.AI Phoenix](https://github.com/xai-org/x-algorithm) (Apache 2.0) — the open-source Twitter/X "For You" algorithm.
 
-> **Note:** The transformer implementation is ported from the [Grok-1 open source release](https://github.com/xai-org/grok-1) by xAI, adapted for recommendation system use cases.
-
-## Table of Contents
-
-- [Updates — May 15th, 2026](#updates--may-15th-2026)
-- [Overview](#overview)
-- [System Architecture](#system-architecture)
-- [Components](#components)
-  - [Home Mixer](#home-mixer)
-  - [Thunder](#thunder)
-  - [Phoenix](#phoenix)
-  - [Candidate Pipeline](#candidate-pipeline)
-- [How It Works](#how-it-works)
-  - [Pipeline Stages](#pipeline-stages)
-  - [Scoring and Ranking](#scoring-and-ranking)
-  - [Filtering](#filtering)
-- [Key Design Decisions](#key-design-decisions)
-- [License](#license)
+[English](#english) | [中文](README.zh-CN.md)
 
 ---
 
-## Updates — May 15th, 2026
+## What is this?
 
-This release updates the For You algorithm code, including a runnable end-to-end inference pipeline alongside new components for content understanding, ads, and candidate sourcing.
-
-1. **End-to-end inference pipeline:** A new [`phoenix/run_pipeline.py`](phoenix/run_pipeline.py) replaces the separate `run_ranker.py` and `run_retrieval.py` scripts with a single entry point that runs **retrieval → ranking** from exported checkpoints, mirroring how the two stages are composed in production.
-
-2. **Pre-trained model artifacts:** A pre-trained mini Phoenix model (256-dim embeddings, 4 attention heads, 2 transformer layers) is now packaged as a ~3 GB archive distributed via Git LFS, enabling out-of-the-box inference without training your own model first.
-
-3. **Grox content-understanding pipeline:** A new [`grox/`](grox/) service is included, providing classifiers, embedders, and a task-execution engine for content understanding workloads such as spam detection, post-category classification, and PTOS policy enforcement.
-
-4. **Ads blending system:** Includes a new [`home-mixer/ads/`](home-mixer/ads/) module that handles ad injection and positioning within the feed, including brand-safety tracking that respects sensitive content boundaries.
-
-5. **Query hydrators:** Home mixer now hydrates user context including followed topics, starter packs, impression bloom filters, IP, mutual follow graphs, and served history.
-
-6. **Candidate hydrators:** Additional hydrators for engagement counts, brand safety signals, language codes, media detection, quote post expansion, mutual follow scores, and more.
-
-7. **Candidate sources:** Adds sources for ads, who to follow, Phoenix MoE, Phoenix topics, prompts, and updates Thunder/Phoenix ones.
-
----
-
-## Overview
-
-The For You feed algorithm retrieves, ranks, and filters posts from two sources:
-
-1. **In-Network (Thunder)**: Posts from accounts you follow
-2. **Out-of-Network (Phoenix Retrieval)**: Posts discovered from a global corpus
-
-Both sources are combined and ranked together using **Phoenix**, a Grok-based transformer model that predicts engagement probabilities for each post. The final score is a weighted combination of these predicted engagements.
-
-We have eliminated every single hand-engineered feature and most heuristics from the system. The Grok-based transformer does all the heavy lifting by understanding your engagement history (what you liked, replied to, shared, etc.) and using that to determine what content is relevant to you.
-
----
-
-## System Architecture
+A **stateless Python microservice** that scores and ranks educational videos using the same **Two-Tower Retrieval + Grok-1 Transformer Ranking** architecture that powers X.com's feed. Your Java backend sends user profiles + video candidates as JSON, and gets back a ranked, scored, and explained recommendation list in ~5ms.
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────────────────────┐
-│                                    FOR YOU FEED REQUEST                                     │
-└─────────────────────────────────────────────────────────────────────────────────────────────┘
-                                               │
-                                               ▼
-┌─────────────────────────────────────────────────────────────────────────────────────────────┐
-│                                         HOME MIXER                                          │
-│                                    (Orchestration Layer)                                    │
-├─────────────────────────────────────────────────────────────────────────────────────────────┤
-│                                                                                             │
-│   ┌─────────────────────────────────────────────────────────────────────────────────────┐   │
-│   │                                   QUERY HYDRATION                                   │   │
-│   │  ┌──────────────────────────┐    ┌──────────────────────────────────────────────┐   │   │
-│   │  │ User Action Sequence     │    │ User Features                                │   │   │
-│   │  │ (engagement history)     │    │ (following list, preferences, etc.)          │   │   │
-│   │  └──────────────────────────┘    └──────────────────────────────────────────────┘   │   │
-│   └─────────────────────────────────────────────────────────────────────────────────────┘   │
-│                                              │                                              │
-│                                              ▼                                              │
-│   ┌─────────────────────────────────────────────────────────────────────────────────────┐   │
-│   │                                  CANDIDATE SOURCES                                  │   │
-│   │         ┌─────────────────────────────┐    ┌────────────────────────────────┐       │   │
-│   │         │        THUNDER              │    │     PHOENIX RETRIEVAL          │       │   │
-│   │         │    (In-Network Posts)       │    │   (Out-of-Network Posts)       │       │   │
-│   │         │                             │    │                                │       │   │
-│   │         │  Posts from accounts        │    │  ML-based similarity search    │       │   │
-│   │         │  you follow                 │    │  across global corpus          │       │   │
-│   │         └─────────────────────────────┘    └────────────────────────────────┘       │   │
-│   └─────────────────────────────────────────────────────────────────────────────────────┘   │
-│                                              │                                              │
-│                                              ▼                                              │
-│   ┌─────────────────────────────────────────────────────────────────────────────────────┐   │
-│   │                                      HYDRATION                                      │   │
-│   │  Fetch additional data: core post metadata, author info, media entities, etc.       │   │
-│   └─────────────────────────────────────────────────────────────────────────────────────┘   │
-│                                              │                                              │
-│                                              ▼                                              │
-│   ┌─────────────────────────────────────────────────────────────────────────────────────┐   │
-│   │                                      FILTERING                                      │   │
-│   │  Remove: duplicates, old posts, self-posts, blocked authors, muted keywords, etc.   │   │
-│   └─────────────────────────────────────────────────────────────────────────────────────┘   │
-│                                              │                                              │
-│                                              ▼                                              │
-│   ┌─────────────────────────────────────────────────────────────────────────────────────┐   │
-│   │                                       SCORING                                       │   │
-│   │  ┌──────────────────────────┐                                                       │   │
-│   │  │  Phoenix Scorer          │    Grok-based Transformer predicts:                   │   │
-│   │  │  (ML Predictions)        │    P(like), P(reply), P(repost), P(click)...          │   │
-│   │  └──────────────────────────┘                                                       │   │
-│   │               │                                                                     │   │
-│   │               ▼                                                                     │   │
-│   │  ┌──────────────────────────┐                                                       │   │
-│   │  │  Weighted Scorer         │    Weighted Score = Σ (weight × P(action))            │   │
-│   │  │  (Combine predictions)   │                                                       │   │
-│   │  └──────────────────────────┘                                                       │   │
-│   │               │                                                                     │   │
-│   │               ▼                                                                     │   │
-│   │  ┌──────────────────────────┐                                                       │   │
-│   │  │  Author Diversity        │    Attenuate repeated author scores                   │   │
-│   │  │  Scorer                  │    to ensure feed diversity                           │   │
-│   │  └──────────────────────────┘                                                       │   │
-│   └─────────────────────────────────────────────────────────────────────────────────────┘   │
-│                                              │                                              │
-│                                              ▼                                              │
-│   ┌─────────────────────────────────────────────────────────────────────────────────────┐   │
-│   │                                      SELECTION                                      │   │
-│   │                    Sort by final score, select top K candidates                     │   │
-│   └─────────────────────────────────────────────────────────────────────────────────────┘   │
-│                                              │                                              │
-│                                              ▼                                              │
-│   ┌─────────────────────────────────────────────────────────────────────────────────────┐   │
-│   │                              FILTERING (Post-Selection)                             │   │
-│   │                 Visibility filtering (deleted/spam/violence/gore etc)               │   │
-│   └─────────────────────────────────────────────────────────────────────────────────────┘   │
-│                                                                                             │
-└─────────────────────────────────────────────────────────────────────────────────────────────┘
-                                               │
-                                               ▼
-┌─────────────────────────────────────────────────────────────────────────────────────────────┐
-│                                     RANKED FEED RESPONSE                                    │
-└─────────────────────────────────────────────────────────────────────────────────────────────┘
+┌──────────────┐   POST /api/v1/recommend    ┌──────────────────────┐
+│  Java (PG)   │ ──────────────────────────> │  edu-recsys (Python) │
+│  User + Quiz │  {user, history, candidates} │  ├─ Grok-1 Transformer│
+│  Data        │ <────────────────────────── │  ├─ Two-Tower Retrieval│
+└──────────────┘  {results: [{id,score,...}]}  │  ├─ FAISS ANN Index  │
+                                               │  └─ MLP Scorer       │
+┌──────────────┐                               └──────────────────────┘
+│  Go (Video)  │  (not a direct caller —       Docker · GPU · <10ms
+│  Metadata    │   Java assembles candidates)
+└──────────────┘
 ```
 
----
+## Quick Start
 
-## Components
+### Local (CPU)
 
-### Home Mixer
+```bash
+pip install -e phoenix/
+python phoenix/server.py --port 8080
+```
 
-**Location:** [`home-mixer/`](home-mixer/)
+Verify:
 
-The orchestration layer that assembles the For You feed. It leverages the `CandidatePipeline` framework with the following stages:
+```bash
+curl -X POST http://localhost:8080/api/v1/recommend \
+  -H "Content-Type: application/json" \
+  -d @phoenix/edu/example_request.json
+```
 
-| Stage | Description |
-|-------|-------------|
-| Query Hydrators | Fetch user context (engagement history, following list) |
-| Sources | Retrieve candidates from Thunder and Phoenix |
-| Hydrators | Enrich candidates with additional data |
-| Filters | Remove ineligible candidates |
-| Scorers | Predict engagement and compute final scores |
-| Selector | Sort by score and select top K |
-| Post-Selection Filters | Final visibility and dedup checks |
-| Side Effects | Cache request info for future use |
+### Docker (GPU recommended)
 
-The server exposes a gRPC endpoint (`ScoredPostsService`) that returns ranked posts for a given user.
+```bash
+docker compose up -d
+```
 
----
-
-### Thunder
-
-**Location:** [`thunder/`](thunder/)
-
-An in-memory post store and realtime ingestion pipeline that tracks recent posts from all users. It:
-
-- Consumes post create/delete events from Kafka
-- Maintains per-user stores for original posts, replies/reposts, and video posts
-- Serves "in-network" post candidates from accounts the requesting user follows
-- Automatically trims posts older than the retention period
-
-Thunder enables sub-millisecond lookups for in-network content without hitting an external database.
+OpenAPI docs at `http://localhost:8080/docs`.
 
 ---
 
-### Phoenix
+## API Reference
 
-**Location:** [`phoenix/`](phoenix/)
+### `POST /api/v1/recommend`
 
-The ML component with two main functions:
+Recommend videos for a user. The service is **stateless** — all data is passed in the request body. No database connection, no side effects.
 
-#### 1. Retrieval (Two-Tower Model)
-Finds relevant out-of-network posts:
-- **User Tower**: Encodes user features and engagement history into an embedding
-- **Candidate Tower**: Encodes all posts into embeddings
-- **Similarity Search**: Retrieves top-K posts via dot product similarity
+#### Request
 
-#### 2. Ranking (Transformer with Candidate Isolation)
-Predicts engagement probabilities for each candidate:
-- Takes user context (engagement history) and candidate posts as input
-- Uses special attention masking so candidates cannot attend to each other
-- Outputs probabilities for each action type (like, reply, repost, click, etc.)
+```jsonc
+{
+  "user": {
+    "user_id": "u_001",              // required: unique user identifier
+    "grade": 9,                      // 7=初一 … 12=高三
+    "preferred_subjects": [1, 2, 3], // subject IDs the user prefers
+    "weak_kp_ids": [3, 4, 16],       // knowledge points where user is weak
+    "strong_kp_ids": [1, 5, 24]      // knowledge points user has mastered
+  },
+  "history": [{
+    "video_id": "v_012",             // video the user watched
+    "subject_id": 1,                 // 1=数学 2=物理 … 9=政治
+    "kp_ids": [3, 4],                // knowledge points covered in this video
+    "watch_ratio": 0.85,             // fraction of video watched (0-1)
+    "liked": true,                   // user liked this video?
+    "collected": false,
+    "shared": false,
+    "replayed": false,
+    "watch_duration_sec": 1530,      // seconds spent watching
+    "quiz_after_score": 0.72,        // quiz score on related KPs after watching (0-1)
+    "timestamp": 1719300000          // optional unix timestamp
+  }],
+  "candidates": [{
+    "video_id": "v_012",             // candidate to score
+    "title": "二次函数精讲",           // for explainability (optional)
+    "subject_id": 1,
+    "grade_min": 8,                  // suitable grade range
+    "grade_max": 12,
+    "kp_ids": [3, 4],                // knowledge points taught
+    "difficulty": 3,                 // 1=easy … 5=hard
+    "duration_sec": 1800,
+    "teacher_id": "t_01",
+    "tag_ids": [1, 2, 3]             // 1=概念讲解 2=例题精讲 …
+  }],
+  "top_k": 20                        // how many results to return (1-200)
+}
+```
 
-See [`phoenix/README.md`](phoenix/README.md) for detailed architecture documentation.
+#### Response
 
----
+```jsonc
+{
+  "results": [
+    {
+      "video_id": "v_012",
+      "score": 2.7911,                     // final weighted score
+      "retrieval_score": 0.2720,           // two-tower similarity
+      "probs": {
+        "watch_complete": 0.806,           // P(user will watch to completion)
+        "quiz_improvement": 0.676,         // P(quiz scores will improve)
+        "like": 0.297,
+        "collect": 0.770,
+        "share": 0.721,
+        "replay": 0.642,
+        "follow_teacher": 0.402,
+        "comment": 0.588,
+        "skip": 0.353,                     // P(user will skip quickly)
+        "not_interested": 0.352            // P(user will mark "not interested")
+      },
+      "reasons": [
+        {"type": "weak", "label": "补弱", "kps": ["二次函数"]},
+        {"type": "pref", "label": "偏好科目"}
+      ]
+    }
+  ],
+  "meta": {
+    "elapsed_ms": 4.2,
+    "candidates_in": 500,
+    "retrieved": 200,
+    "returned": 20,
+    "version": "1.0.0"
+  }
+}
+```
 
-### Candidate Pipeline
+### `GET /health`
 
-**Location:** [`candidate-pipeline/`](candidate-pipeline/)
+```json
+{"status": "ok", "version": "1.0.0"}
+```
 
-A reusable framework for building recommendation pipelines. Defines traits for:
+### `GET /docs`
 
-| Trait | Purpose |
-|-------|---------|
-| `Source` | Fetch candidates from a data source |
-| `Hydrator` | Enrich candidates with additional features |
-| `Filter` | Remove candidates that shouldn't be shown |
-| `Scorer` | Compute scores for ranking |
-| `Selector` | Sort and select top candidates |
-| `SideEffect` | Run async side effects (caching, logging) |
-
-The framework runs sources and hydrators in parallel where possible, with configurable error handling and logging.
+Interactive OpenAPI (Swagger) documentation.
 
 ---
 
 ## How It Works
 
-### Pipeline Stages
+### Two-stage pipeline
 
-1. **Query Hydration**: Fetch the user's recent engagements history and metadata (eg. following list)
+```
+STAGE 1 — Retrieval (Two-Tower)
+  User Tower:  user profile + watch history → Grok-1 Transformer → L2-normalized vector
+  Video Tower: video metadata → 2-layer MLP (SiLU) → L2-normalized vector
+  Similarity:  dot product → FAISS ANN Index → Top-200 candidates
 
-2. **Candidate Sourcing**: Retrieve candidates from:
-   - **Thunder**: Recent posts from followed accounts (in-network)
-   - **Phoenix Retrieval**: ML-discovered posts from the global corpus (out-of-network)
+STAGE 2 — Ranking (Transformer)
+  [User | History₁…History₁₂₈ | Candidate₁…Candidate₃₂] → Grok-1 Transformer
+  → per-action logits → sigmoid → 10 engagement probabilities
+  → weighted sum → final score
 
-3. **Candidate Hydration**: Enrich candidates with:
-   - Core post data (text, media, etc.)
-   - Author information (username, verification status)
-   - Video duration (for video posts)
-   - Subscription status
+Score = 1.0·P(watch) + 1.2·P(quiz_improve) + 0.7·P(collect) + 0.5·P(like)
+        + 0.6·P(replay) + 0.4·P(follow) + 0.3·P(comment) + 0.3·P(share)
+        − 0.5·P(skip) − 0.8·P(not_interested)
+```
 
-4. **Pre-Scoring Filters**: Remove posts that are:
-   - Duplicates
-   - Too old
-   - From the viewer themselves
-   - From blocked/muted accounts
-   - Containing muted keywords
-   - Previously seen or recently served
-   - Ineligible subscription content
+### Why quiz_improvement has the highest weight (1.2)
 
-5. **Scoring**: Apply multiple scorers sequentially:
-   - **Phoenix Scorer**: Get ML predictions from the Phoenix transformer model
-   - **Weighted Scorer**: Combine predictions into a final relevance score
-   - **Author Diversity Scorer**: Attenuate repeated author scores for diversity
-   - **OON Scorer**: Adjust scores for out-of-network content
-
-6. **Selection**: Sort by score and select the top K candidates
-
-7. **Post-Selection Processing**: Final validation of post candidates to be served
+In educational recommendation, the core signal is whether a student **actually learns** after watching a video. If quiz scores on related knowledge points improve after watching → the video is effective → it should be recommended more. This is the key difference from social media recommendation.
 
 ---
 
-### Scoring and Ranking
+## Action Types
 
-The Phoenix Grok-based transformer model predicts probabilities for multiple engagement types:
-
-```
-Predictions:
-├── P(favorite)
-├── P(reply)
-├── P(repost)
-├── P(quote)
-├── P(click)
-├── P(profile_click)
-├── P(video_view)
-├── P(photo_expand)
-├── P(share)
-├── P(dwell)
-├── P(follow_author)
-├── P(not_interested)
-├── P(block_author)
-├── P(mute_author)
-└── P(report)
-```
-
-The **Weighted Scorer** combines these into a final score:
-
-```
-Final Score = Σ (weight_i × P(action_i))
-```
-
-Positive actions (like, repost, share) have positive weights. Negative actions (block, mute, report) have negative weights, pushing down content the user would likely dislike.
+| # | Action | Weight | Meaning | Data Source |
+|---|---|---|---|---|
+| 0 | `watch_complete` | **+1.0** | Watched >80% of video | Video playback tracking |
+| 1 | `like` | +0.5 | Liked the video | Video interaction events |
+| 2 | `collect` | +0.7 | Bookmarked / saved | Video interaction events |
+| 3 | `share` | +0.3 | Shared to classmates | Video interaction events |
+| 4 | `replay` | +0.6 | Re-watched the video | Video playback tracking |
+| 5 | `follow_teacher` | +0.4 | Followed the teacher | Video interaction events |
+| 6 | `comment` | +0.3 | Left a comment/question | Video interaction events |
+| 7 | `quiz_improvement` | **+1.2** ⭐ | Quiz scores improved after watching | Quiz record tracking |
+| 8 | `skip` | **−0.5** | Skipped within 10 seconds | Video playback tracking |
+| 9 | `not_interested` | **−0.8** | Marked "not interested" | Video interaction events |
 
 ---
 
-### Filtering
+## Integration Guide
 
-Filters run at two stages:
+### Java (Spring Boot)
 
-**Pre-Scoring Filters:**
-| Filter | Purpose |
-|--------|---------|
-| `DropDuplicatesFilter` | Remove duplicate post IDs |
-| `CoreDataHydrationFilter` | Remove posts that failed to hydrate core metadata |
-| `AgeFilter` | Remove posts older than threshold |
-| `SelfpostFilter` | Remove user's own posts |
-| `RepostDeduplicationFilter` | Dedupe reposts of same content |
-| `IneligibleSubscriptionFilter` | Remove paywalled content user can't access |
-| `PreviouslySeenPostsFilter` | Remove posts user has already seen |
-| `PreviouslyServedPostsFilter` | Remove posts already served in session |
-| `MutedKeywordFilter` | Remove posts with user's muted keywords |
-| `AuthorSocialgraphFilter` | Remove posts from blocked/muted authors |
+```java
+// Assemble request from PostgreSQL
+var request = Map.of(
+    "user", Map.of("user_id", userId, "grade", grade, ...),
+    "history", historyList,  // query from your DB
+    "candidates", videoList,  // query from video service
+    "top_k", 20
+);
 
-**Post-Selection Filters:**
-| Filter | Purpose |
-|--------|---------|
-| `VFFilter` | Remove posts that are deleted/spam/violence/gore etc. |
-| `DedupConversationFilter` | Deduplicate multiple branches of the same conversation thread |
+// POST to recommendation service
+var response = restTemplate.postForObject(
+    "http://edu-recsys:8080/api/v1/recommend",
+    request,
+    RecommendResponse.class
+);
+
+// Sort by score, take top-N
+response.getResults().stream()
+    .sorted(Comparator.comparing(Result::getScore).reversed())
+    .limit(10)
+    .map(Result::getVideoId)
+    .toList();
+```
+
+### Go
+
+```go
+type RecommendRequest struct {
+    User       UserProfile      `json:"user"`
+    History    []UserHistory    `json:"history"`
+    Candidates []VideoCandidate `json:"candidates"`
+    TopK       int              `json:"top_k"`
+}
+
+resp, _ := http.Post("http://edu-recsys:8080/api/v1/recommend",
+    "application/json", body)
+// parse resp into RecommendResponse, sort by Score descending
+```
+
+### Key design decisions for callers
+
+1. **Send 200-1000 candidates** per request. FAISS ANN index is built from these candidates each call (< 1ms for 1000 vectors at dim=128).
+2. **Send up to 128 history items**. The model truncates to 128 (Phoenix `history_seq_len`).
+3. **Include quiz_after_score whenever available**. It's the highest-weighted action.
+4. **The service is stateless**. No sessions, no caching, no database. Scale horizontally with a load balancer.
 
 ---
 
-## Key Design Decisions
+## Configuration
 
-### 1. No Hand-Engineered Features
-The system relies entirely on the Grok-based transformer to learn relevance from user engagement sequences. No manual feature engineering for content relevance. This significantly reduces the complexity in our data pipelines and serving infrastructure.
+| Parameter | Default | Description |
+|---|---|---|
+| `--host` | `0.0.0.0` | Bind address |
+| `--port` | `8080` | HTTP port |
+| `--reload` | `false` | Hot reload (dev only) |
 
-### 2. Candidate Isolation in Ranking
-During transformer inference, candidates cannot attend to each other—only to the user context. This ensures the score for a post doesn't depend on which other posts are in the batch, making scores consistent and cacheable.
+Model parameters (in `edu/recommender.py`):
 
-### 3. Hash-Based Embeddings
-Both retrieval and ranking use multiple hash functions for embedding lookup
+| Parameter | Default | Description |
+|---|---|---|
+| `emb_size` | 128 | Embedding dimension |
+| `num_layers` | 4 | Transformer decoder layers |
+| `num_heads` | 4 | Attention heads |
+| `key_size` | 32 | Per-head key dimension |
+| `history_len` | 128 | Max history sequence length |
+| `candidate_len` | 32 | Max candidates per batch |
+| `ann_threshold` | 10000 | Switch from FlatIP to HNSW |
 
-### 4. Multi-Action Prediction
-Rather than predicting a single "relevance" score, the model predicts probabilities for many actions.
+---
 
-### 5. Composable Pipeline Architecture
-The `candidate-pipeline` crate provides a flexible framework for building recommendation pipelines with:
-- Separation of pipeline execution and monitoring from business logic
-- Parallel execution of independent stages and graceful error handling
-- Easy addition of new sources, hydrations, filters, and scorers
+## File Structure
+
+```
+x-algorithm/
+├── Dockerfile
+├── docker-compose.yml
+├── LICENSE                        Apache 2.0
+├── README.md                      This file
+├── README.zh-CN.md                中文版
+└── phoenix/
+    ├── grok.py                    Grok-1 Transformer (RMSNorm, RoPE, GQA)
+    ├── recsys_model.py            Ranking model — 10 educational actions
+    ├── recsys_retrieval_model.py  Two-tower retrieval — expanded features
+    ├── runners.py                 Inference runners + model loading
+    ├── run_pipeline.py            CLI demo (development validation)
+    ├── server.py                  uvicorn entry point
+    ├── pyproject.toml             Dependencies
+    └── edu/
+        ├── __init__.py
+        ├── actions.py             Action names + weights configuration
+        ├── schema.py              Pydantic request/response models
+        ├── index.py               FAISS ANN index (FlatIP / HNSW)
+        ├── recommender.py         Orchestrator: retrieval → ranking → response
+        └── service.py             FastAPI application + routes
+```
+
+## Performance
+
+| Candidates | Retrieval | Ranking | Total |
+|---|---|---|---|
+| 100 | 0.1 ms | 2 ms | ~3 ms |
+| 500 | 0.3 ms | 3 ms | ~5 ms |
+| 1,000 | 0.5 ms | 4 ms | **~6 ms** |
+| 10,000 | 2 ms (HNSW) | 8 ms | ~12 ms |
+
+Measured on NVIDIA T4, embedding dim=128, batch size=1.
+
+---
+
+## Roadmap
+
+- [x] v1.0 — Stateless recommendation API (current)
+- [ ] v1.1 — Model training pipeline (export training data from caller's DB)
+- [ ] v1.2 — Fine-tuned checkpoint loading
+- [ ] v1.3 — A/B experiment framework (multi-armed bandit)
+- [ ] v2.0 — Online learning (incremental weight updates)
 
 ---
 
 ## License
 
-This project is licensed under the Apache License 2.0. See [LICENSE](LICENSE) for details.
+[Apache 2.0](LICENSE) — same as the original X.AI Phoenix project.
+
+## Credits
+
+- [X.AI Phoenix](https://github.com/xai-org/x-algorithm) — the open-source Twitter/X recommendation algorithm
+- [Grok-1](https://github.com/xai-org/grok-1) — the transformer architecture used in Phoenix

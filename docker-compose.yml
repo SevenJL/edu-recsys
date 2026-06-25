@@ -1,0 +1,26 @@
+version: "3.8"
+
+services:
+  edu-recsys:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: edu-recsys:1.0.0
+    container_name: edu-recsys
+    ports:
+      - "8080:8080"
+    environment:
+      - JAX_PLATFORM_NAME=cpu
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3.11", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

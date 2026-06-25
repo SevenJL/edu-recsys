@@ -1,38 +1,25 @@
 [project]
-name = "grok-1"
-version = "0.1.0"
-description = "Grok-1 model"
+name = "edu-recsys"
+version = "1.0.0"
+description = "Educational Video Recommendation Service — adapted from X.AI Phoenix"
 readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+
 dependencies = [
     "dm-haiku>=0.0.13",
-    "jax==0.8.1",
-    "numpy>=1.26.4",
-    "pyright>=1.1.408",
+    "jax>=0.4.0",
+    "numpy>=1.26",
+    "fastapi>=0.100",
+    "uvicorn[standard]>=0.23",
+    "pydantic>=2.0",
+    "faiss-cpu>=1.7; platform_system != 'Linux'",
+    "faiss-gpu>=1.7; platform_system == 'Linux'",
 ]
 
-[tool.uv]
-environments = [
-    "sys_platform == 'darwin'",
-    "sys_platform == 'linux'",
-]
+[project.optional-dependencies]
+gpu = ["jax[cuda12]", "faiss-gpu>=1.7"]
+dev = ["pytest", "httpx"]
 
-[tool.ruff]
-indent-width = 4
-line-length = 100
-
-[tool.ruff.lint]
-ignore = [
-    "E722",
-    "E731",
-    "E741",
-    "F405",
-    "E402",
-    "F403",
-]
-select = ["ISC001"]
-
-[dependency-groups]
-dev = [
-    "pytest",
-]
+[tool.setuptools.packages.find]
+include = ["*.py", "edu/*.py"]
